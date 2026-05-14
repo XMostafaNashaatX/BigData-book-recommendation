@@ -1,0 +1,243 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{graphicx}
+\usepackage{hyperref}
+\usepackage{float}
+
+\title{Real-Time Book Recommendation System}
+\author{Big Data Analytics Mini Project 3}
+\date{May 2026}
+
+\begin{document}
+\maketitle
+
+\section{Project Overview}
+
+This project implements a real-time recommendation system for the books domain.
+The selected focus is real-time intelligence. The system trains a batch
+collaborative filtering model using Spark MLlib ALS, then consumes live rating
+events from Kafka using Spark Structured Streaming. The streaming layer computes
+windowed metrics, detects rating spikes, handles malformed records, and updates
+Top-5 book recommendations using both historical ALS output and live trends.
+
+\section{Dataset}
+
+The dataset used for this run was the UCSD Amazon Review Data 2018 Books
+dataset. The raw Amazon fields were converted into the required project schema:
+
+\begin{center}
+\texttt{user\_id, item\_id, rating, timestamp}
+\end{center}
+
+\begin{table}[H]
+\centering
+\begin{tabular}{lr}
+\toprule
+Metric & Value \\
+\midrule
+Raw records & 525,000 \\
+Clean user-item records & 510,945 \\
+Training records & 408,816 \\
+Testing records & 102,129 \\
+\bottomrule
+\end{tabular}
+\caption{Dataset and preprocessing summary.}
+\end{table}
+
+Spark is useful for this dataset because recommendation training, user-item
+aggregation, and streaming windows must process hundreds of thousands of records
+and can scale to the full Amazon Books dataset.
+
+\section{System Architecture}
+
+The implemented pipeline is:
+
+\begin{center}
+\texttt{Amazon Books CSV -> Spark ALS -> Kafka Producer -> Kafka Topic -> Spark Streaming -> JSON Output/Dashboard}
+\end{center}
+
+The Kafka topic used in the run was \texttt{book-ratings} with 2 partitions.
+Events were keyed by \texttt{user\_id}. This keeps each user's interactions
+ordered while allowing Kafka and Spark to process users in parallel.
+
+\section{Batch Machine Learning}
+
+The batch model was trained with Spark MLlib ALS. The initial ALS run had RMSE
+above the required threshold of 1.5, so the model was tuned using different
+\texttt{rank} and \texttt{regParam} values.
+
+\begin{table}[H]
+\centering
+\begin{tabular}{lrr}
+\toprule
+Run & Parameters & RMSE \\
+\midrule
+Initial & rank=12, regParam=0.1, maxIter=10 & 1.5186 \\
+Best tuned & rank=8, regParam=0.2, maxIter=10 & 1.2577 \\
+\bottomrule
+\end{tabular}
+\caption{ALS evaluation result.}
+\end{table}
+
+The final RMSE was 1.2577, which is below the assignment threshold. The saved
+outputs were \texttt{artifacts/als\_model}, \texttt{artifacts/user\_recommendations},
+and \texttt{artifacts/als\_metrics.json}.
+
+\section{Streaming Processing}
+
+Spark Structured Streaming consumed JSON events from Kafka. Each event had this
+format:
+
+\begin{center}
+\texttt{\{user\_id, item\_id, rating, timestamp\}}
+\end{center}
+
+The streaming app used a 30-second window with a 10-second slide. A 2-minute
+watermark was used for late data. Records arriving within the watermark were
+processed; records arriving after the watermark were dropped from stateful
+window output. Malformed records were written separately for auditing.
+
+The custom real-time metric was the trending score:
+
+\begin{center}
+\texttt{trending\_score = (avg\_rating / 5) * log1p(interaction\_count) * (1 + min(rating\_variance, 2.5) / 5)}
+\end{center}
+
+\section{Streaming Results}
+
+The producer streamed live Amazon Books rating events at 20 events per second.
+Malformed test records were injected every 200 events to verify malformed record
+handling.
+
+\begin{table}[H]
+\centering
+\begin{tabular}{lr}
+\toprule
+Streaming output & Records captured \\
+\midrule
+Dynamic recommendations & 4,354 \\
+Item metric rows & 4,340 \\
+User activity rows & 6,974 \\
+Alerts & 262 \\
+Malformed records captured & 22 \\
+\bottomrule
+\end{tabular}
+\caption{Streaming output counts from the run artifacts.}
+\end{table}
+
+The dashboard showed 20 recent rows for recommendations, trending items, user
+activity, and alerts. The live dashboard screenshot showed non-empty outputs in
+all four panels.
+
+\subsection{Recommendation Example}
+
+\begin{table}[H]
+\centering
+\begin{tabular}{rrrrp{2.8in}}
+\toprule
+User & Batch & Latency ms & Count & Example recommendation reasons \\
+\midrule
+147121 & 15 & 952.271 & 5 & ALS preference boosted by latest positive rating \\
+253480 & 15 & 952.271 & 5 & ALS preference boosted by latest positive rating \\
+134351 & 15 & 952.271 & 5 & ALS preference boosted by latest positive rating \\
+\bottomrule
+\end{tabular}
+\caption{Example Top-5 dynamic recommendation outputs.}
+\end{table}
+
+Across captured recommendation rows, latency ranged from 534.210 ms to
+4,425.942 ms, with an average of 2,530.982 ms. This is below the 5-second bonus
+latency target.
+
+\subsection{Trending Item Examples}
+
+\begin{table}[H]
+\centering
+\begin{tabular}{rrrrr}
+\toprule
+Item ID & Avg rating & Interactions & Rating variance & Trending score \\
+\midrule
+791 & 4.6522 & 23 & 1.3281 & 3.7424 \\
+791 & 4.6000 & 20 & 1.5158 & 3.6501 \\
+791 & 4.5714 & 21 & 1.0571 & 3.4236 \\
+791 & 4.4583 & 24 & 0.9547 & 3.4182 \\
+1755 & 4.6000 & 25 & 0.6667 & 3.3971 \\
+\bottomrule
+\end{tabular}
+\caption{Highest trending scores observed in the streaming output.}
+\end{table}
+
+\subsection{Alert Examples}
+
+\begin{table}[H]
+\centering
+\begin{tabular}{llrr}
+\toprule
+Alert type & Entity & Metric value & Window result \\
+\midrule
+ITEM\_RATING\_SPIKE & Item 2537 & 5.0000 & Rating spike detected \\
+ITEM\_RATING\_SPIKE & Item 1748 & 5.0000 & Rating spike detected \\
+ITEM\_RATING\_SPIKE & Item 137 & 5.0000 & Rating spike detected \\
+ITEM\_RATING\_SPIKE & Item 2082 & 4.8000 & Rating spike detected \\
+ITEM\_RATING\_SPIKE & Item 2552 & 4.6667 & Rating spike detected \\
+\bottomrule
+\end{tabular}
+\caption{Example alerts generated by Spark Structured Streaming.}
+\end{table}
+
+\section{Proof Screenshots}
+
+The following screenshots were captured from the completed local run and are
+included as visual proof of the batch and streaming outputs.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.88\textwidth]{screenshots/als_metrics_screenshot.png}
+\caption{ALS metrics output showing 525,000 raw records, tuned RMSE of 1.2577, and final parameters.}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{screenshots/producer_progress_screenshot.png}
+\caption{Kafka producer streaming book rating events into the \texttt{book-ratings} topic.}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.9\textwidth]{screenshots/artifacts_listing_screenshot.png}
+\caption{Generated Spark artifacts: ALS model, saved user recommendations, and metrics JSON.}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{screenshots/dashboard_results_screenshot.png}
+\caption{Book Stream Intelligence dashboard showing recommendations, trending items, user activity, and alerts.}
+\end{figure}
+
+\section{Discussion}
+
+The system combines historical and real-time data. ALS learns long-term user
+preferences from historical ratings, while Spark Streaming adjusts outputs using
+current trends and the user's latest event. This design is practical because ALS
+is a batch algorithm and does not update model factors for every new Kafka
+message. The streaming layer therefore provides immediate intelligence without
+requiring constant model retraining.
+
+The main implementation challenge was running Spark and Kafka natively on
+Windows. Spark required Java and Hadoop Windows helper files, while Kafka was
+started directly through Java because the Windows batch scripts had classpath
+and deprecated command issues. After configuration, the full pipeline ran and
+produced model metrics, streaming metrics, alerts, malformed record output, and
+dashboard results.
+
+\section{Conclusion}
+
+The project met the core requirements: real book recommendation data, Spark ALS
+training, RMSE evaluation and tuning, Kafka streaming, 30-second window
+analytics with 10-second slide, a custom trending score, alerting, late data
+watermarking, malformed record handling, dynamic Top-5 recommendations, latency
+measurement, and a dashboard view.
+
+\end{document}

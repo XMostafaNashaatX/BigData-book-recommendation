@@ -1,0 +1,5 @@
+pyspark==3.5.1
+kafka-python>=2.0.2
+numpy>=1.23
+pandas>=1.5
+pytest>=8.0
